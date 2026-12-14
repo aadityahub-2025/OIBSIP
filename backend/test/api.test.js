@@ -200,7 +200,23 @@ describe("PizzaChamber Backend API", () => {
     });
   });
 
-  it("serves health check, CORS loopback origins, and public catalog", async () => {
+  it("serves health check, CORS loopback and trailing-slash normalized origins, and public catalog", async () => {
+    const previousFrontendUrl = process.env.FRONTEND_URL;
+    process.env.FRONTEND_URL = "https://pizzachamber.netlify.app/";
+    const prodApp = createApp();
+    const trailingSlashCheck = await request(prodApp)
+      .get("/api/health")
+      .set("Origin", "https://pizzachamber.netlify.app");
+    expect(trailingSlashCheck.status).toBe(200);
+    expect(trailingSlashCheck.headers["access-control-allow-origin"]).toBe(
+      "https://pizzachamber.netlify.app",
+    );
+    if (previousFrontendUrl === undefined) {
+      delete process.env.FRONTEND_URL;
+    } else {
+      process.env.FRONTEND_URL = previousFrontendUrl;
+    }
+
     const health = await request(app)
       .get("/api/health")
       .set("Origin", "http://127.0.0.1:5173");
