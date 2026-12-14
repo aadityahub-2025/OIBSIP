@@ -1,0 +1,95 @@
+rules_version = '2';
+
+service cloud.firestore {
+  match /databases/{database}/documents {
+    function signedIn() {
+      return request.auth != null;
+    }
+
+    function isOwner(userId) {
+      return signedIn() && request.auth.uid == userId;
+    }
+
+    function isAdmin() {
+      return signedIn() && request.auth.token.admin == true;
+    }
+
+    function isValidUserProfile() {
+      return request.resource.data.keys().hasOnly([
+        'name',
+        'email',
+        'phone',
+        'defaultAddress',
+        'rewardsPoints',
+        'createdAt',
+        'updatedAt'
+      ]);
+    }
+
+    match /users/{userId} {
+      allow read: if isOwner(userId) || isAdmin();
+      allow create: if isOwner(userId) && isValidUserProfile();
+      allow update: if isOwner(userId) &&
+        isValidUserProfile() &&
+        request.resource.data.rewardsPoints == resource.data.rewardsPoints;
+      allow delete: if isAdmin();
+
+      match /cart/{cartItemId} {
+        allow read, write: if isOwner(userId);
+      }
+
+      match /favorites/{pizzaId} {
+        allow read, write: if isOwner(userId);
+      }
+
+      match /rewards/{rewardId} {
+        allow read: if isOwner(userId) || isAdmin();
+        allow write: if isAdmin();
+      }
+    }
+
+    match /categories/{categoryId} {
+      allow read: if true;
+      allow write: if isAdmin();
+    }
+
+    match /pizzas/{pizzaId} {
+      allow read: if true;
+      allow write: if isAdmin();
+    }
+
+    match /offers/{offerId} {
+      allow read: if true;
+      allow write: if isAdmin();
+    }
+
+    match /orders/{orderId} {
+      allow read: if isAdmin() || (
+        signedIn() && resource.data.userId == request.auth.uid
+      );
+      allow create: if false;
+      allow update: if isAdmin();
+      allow delete: if isAdmin();
+    }
+
+    match /paymentIntents/{intentId} {
+      allow read, write: if false;
+    }
+
+    match /inventory/{inventoryId} {
+      allow read: if isAdmin();
+      allow write: if isAdmin();
+    }
+
+    match /customers/{customerId} {
+      allow read: if isAdmin();
+      allow write: if isAdmin();
+    }
+
+    match /newsletterSubscriptions/{subscriptionId} {
+      allow create: if request.resource.data.email is string &&
+        request.resource.data.email.size() > 3;
+      allow read, update, delete: if isAdmin();
+    }
+  }
+}
