@@ -77,7 +77,9 @@ Customers can browse signature pizzas and combos, assemble custom pizzas in an i
 | :--- | :--- |
 | **Frontend** | React 19, Vite 8, Tailwind CSS 4, React Router 7, Framer Motion, Lucide React, Three.js (`@react-three/fiber`, `@react-three/drei`) |
 | **Backend** | Node.js (≥ 22.12), Express.js, Helmet, CORS, `dotenv`, `node-cron`, Nodemailer |
-| **Database & Authentication** | Firebase Authentication, Cloud Firestore, Firebase Admin SDK, Firestore Security Rules & Composite Indexes |
+| **Authentication** | Firebase Authentication (Email/Password, Email Verification, ID Tokens, Custom Claims) |
+| **Database** | Cloud Firestore (Security Rules, Composite Indexes, Atomic Transactions) |
+| **Backend Admin SDK** | Firebase Admin SDK (`firebase-admin` for token verification & server-side Firestore operations) |
 | **Payment Gateway** | Razorpay Node SDK & Checkout (Test Mode with `crypto.timingSafeEqual` HMAC-SHA256 signature verification) |
 | **Testing & Quality** | Vitest, Supertest, Testing Library (`@testing-library/react`, `@testing-library/jest-dom`), jsdom, ESLint |
 | **Deployment** | Netlify (Frontend), Render (Backend API), GitHub |
@@ -88,23 +90,20 @@ Customers can browse signature pizzas and combos, assemble custom pizzas in an i
 
 ```mermaid
 flowchart LR
-    User["Customer / Admin Browser<br/>(React + Vite on Netlify)"] -->|"Firebase Auth<br/>(Email/Password, ID Token)"| FBAuth["Firebase Authentication"]
-    User -->|"REST API + Bearer ID Token"| API["Express.js Backend<br/>(Node.js on Render)"]
-    User -->|"Test Checkout Modal"| RZPCheckout["Razorpay Checkout"]
-    API -->|"verifyIdToken &<br/>custom claims (admin)"| FBAuth
-    API -->|"Admin SDK Transactions<br/>(orders, inventory, users, pizzas)"| Firestore["Cloud Firestore<br/>(+ Security Rules & Indexes)"]
-    API -->|"orders.create &<br/>HMAC-SHA256 verify"| RZPServer["Razorpay API<br/>(Test Mode)"]
+    Frontend["React + Vite Frontend<br/>(Netlify)"] -->|"Firebase Auth<br/>(Email/Password & ID Token)"| FBAuth["Firebase Authentication"]
+    Frontend -->|"REST API + Bearer ID Token"| Backend["Node.js / Express Backend<br/>(Render)"]
+    Frontend -->|"Test Checkout Modal"| RZPCheckout["Razorpay Checkout"]
+    Backend -->|"Firebase Admin SDK:<br/>verifyIdToken & admin claims"| FBAuth
+    Backend -->|"Firebase Admin SDK:<br/>Transactions (orders, inventory, users, pizzas)"| Firestore["Cloud Firestore<br/>(+ Security Rules & Indexes)"]
+    Backend -->|"orders.create &<br/>HMAC-SHA256 verify"| RZPServer["Razorpay API<br/>(Test Mode)"]
     Cron["node-cron Scheduler"] -->|"Low-stock threshold check"| Firestore
     Cron -->|"Nodemailer SMTP Alert"| AdminMail["Admin Email Inbox"]
 ```
 
-### Architecture & Stack Deviation (MongoDB → Firebase)
-- **Original Level 3 Specification:** React.js, Node.js + Express.js, MongoDB + Mongoose, custom JWTs, Razorpay Test Mode, Nodemailer, and `node-cron`.
-- **Implemented Project Stack:** React.js + Vite (`frontend/`), Node.js + Express.js (`backend/`), and **Firebase Authentication + Cloud Firestore + Firebase Admin SDK** (`database/`, `backend/config/firebaseAdmin.js`).
-- **Security Equivalence Preserved:**
-  - **JWT-based authorization:** Clients attach Firebase ID tokens (`Authorization: Bearer <token>`), verified on protected Express routes via `adminAuth.verifyIdToken(token)`.
-  - **Role separation:** Admin privileges require the `{ admin: true }` custom claim assigned exclusively via CLI (`npm run set-admin -- <email>`), never through public registration.
-  - **Transactional integrity:** Order creation, payment intent idempotency, and inventory deduction execute atomically inside `adminDb.runTransaction(...)`.
+### Security & Data Flow
+- **Firebase ID Token Authorization:** Clients authenticate with Firebase Authentication and attach ID tokens (`Authorization: Bearer <token>`), verified on protected Express routes via `adminAuth.verifyIdToken(token)`.
+- **Role-Based Admin Access:** Administrator access requires the `{ admin: true }` Firebase custom claim assigned strictly via CLI (`npm run set-admin -- <email>`), isolated from public customer registration.
+- **Transactional Integrity:** Order creation, Razorpay payment intent idempotency, and 22-ingredient inventory deductions execute atomically inside Cloud Firestore `adminDb.runTransaction(...)`.
 
 ---
 
