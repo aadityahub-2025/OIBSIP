@@ -61,10 +61,15 @@ export function createApp() {
     res.status(404).json({ error: "API route not found." });
   });
 
-  app.use((error, _req, res, _next) => {
+  app.use((error, req, res, _next) => {
     const status = Number(error?.status) || 500;
+    if (status >= 500) {
+      console.error(
+        `[api-error] ${req.method} ${req.originalUrl} status=${status} code=${error?.code || "INTERNAL_ERROR"} message=${error?.message || "Unknown error"}`,
+      );
+    }
     const message =
-      status >= 500 && process.env.NODE_ENV === "production"
+      status >= 500 && process.env.NODE_ENV === "production" && !error?.expose
         ? "An unexpected server error occurred."
         : error?.message || "Request failed.";
 

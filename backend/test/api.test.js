@@ -7,6 +7,7 @@ const mockStore = new Map();
 const mockTokens = new Map();
 const sentEmails = [];
 let razorpayOrderCounter = 0;
+let razorpayOrderError = null;
 
 function clone(value) {
   return value === undefined ? undefined : JSON.parse(JSON.stringify(value));
@@ -120,13 +121,16 @@ vi.mock("razorpay", () => ({
   default: class MockRazorpay {
     constructor() {
       this.orders = {
-        create: async ({ amount, currency, receipt, notes }) => ({
-          id: `order_mock_${++razorpayOrderCounter}`,
-          amount,
-          currency,
-          receipt,
-          notes,
-        }),
+        create: async ({ amount, currency, receipt, notes }) => {
+          if (razorpayOrderError) throw razorpayOrderError;
+          return {
+            id: `order_mock_${++razorpayOrderCounter}`,
+            amount,
+            currency,
+            receipt,
+            notes,
+          };
+        },
       };
     }
   },
@@ -165,6 +169,7 @@ describe("PizzaChamber Backend API", () => {
     mockTokens.clear();
     sentEmails.length = 0;
     razorpayOrderCounter = 0;
+    razorpayOrderError = null;
 
     process.env.RAZORPAY_KEY_ID = "rzp_test_mock_key";
     process.env.RAZORPAY_KEY_SECRET = "mock_razorpay_secret_123";
@@ -426,5 +431,55 @@ describe("PizzaChamber Backend API", () => {
     expect(secondRun.emailSent).toBe(false);
     expect(secondRun.reason).toBe("COOLDOWN_ACTIVE");
     expect(sentEmails).toHaveLength(1);
+  });
+
+  it("strips quotes from Razorpay env keys and exposes clear gateway diagnostics in production", async () => {
+    const prevEnv = process.env.NODE_ENV;
+    process.env.NODE_ENV = "production";
+    process.env.RAZORPAY_KEY_ID = '"rzp_test_quoted"';
+    process.env.RAZORPAY_KEY_SECRET = '"secret_quoted"';
+
+    const deliveryAddress = {
+      fullName: "Verified User",
+      email: "user@example.com",
+      phone: "9876543210",
+      address: "10 Pizza Road",
+      city: "Mumbai",
+      postalCode: "400001",
+    };
+
+    try {
+      const okRes = await request(app)
+        .post("/api/payments/razorpay/order")
+        .set("Authorization", "Bearer verified-user-token")
+        .send({ items: [{ pizzaId: "smoked-margherita", quantity: 1 }], deliveryAddress });
+      expect(okRes.status).toBe(201);
+      expect(okRes.body.keyId).toBe("rzp_test_quoted");
+
+      // Missing credentials in production should expose RAZORPAY_NOT_CONFIGURED (503)
+      delete process.env.RAZORPAY_KEY_SECRET;
+      const missingRes = await request(app)
+        .post("/api/payments/razorpay/order")
+        .set("Authorization", "Bearer verified-user-token")
+        .send({ items: [{ pizzaId: "smoked-margherita", quantity: 1 }], deliveryAddress });
+      expect(missingRes.status).toBe(503);
+      expect(missingRes.body.code).toBe("RAZORPAY_NOT_CONFIGURED");
+
+      // Razorpay 401 should surface RAZORPAY_AUTH_FAILED (502) instead of generic 500
+      process.env.RAZORPAY_KEY_SECRET = "bad_secret";
+      razorpayOrderError = {
+        statusCode: 401,
+        error: { code: "BAD_REQUEST_ERROR", description: "Authentication failed" },
+      };
+      const authFailRes = await request(app)
+        .post("/api/payments/razorpay/order")
+        .set("Authorization", "Bearer verified-user-token")
+        .send({ items: [{ pizzaId: "smoked-margherita", quantity: 1 }], deliveryAddress });
+      expect(authFailRes.status).toBe(502);
+      expect(authFailRes.body.code).toBe("RAZORPAY_AUTH_FAILED");
+    } finally {
+      process.env.NODE_ENV = prevEnv;
+      razorpayOrderError = null;
+    }
   });
 });
