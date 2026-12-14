@@ -3,26 +3,137 @@ import nodemailer from "nodemailer";
 import { adminDb } from "../config/firebaseAdmin.js";
 import { initialInventory } from "../data/catalogSeed.js";
 
-function getSmtpConfig() {
-  const host = process.env.SMTP_HOST?.trim();
-  const port = Number(process.env.SMTP_PORT || 587);
-  const user = process.env.SMTP_USER?.trim();
-  const pass = process.env.SMTP_PASS?.trim();
-  const from = process.env.SMTP_FROM?.trim() || user;
-  const adminEmail = process.env.ADMIN_ALERT_EMAIL?.trim();
+const EMAIL_PATTERN = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
 
-  if (!host || !user || !pass || !adminEmail) {
-    return null;
+function normalizeEnvValue(value) {
+  let trimmed = String(value || "").trim();
+  if (
+    (trimmed.startsWith('"') && trimmed.endsWith('"')) ||
+    (trimmed.startsWith("'") && trimmed.endsWith("'"))
+  ) {
+    trimmed = trimmed.slice(1, -1).trim();
+  }
+  return trimmed;
+}
+
+function escapeHtml(value) {
+  return String(value ?? "")
+    .replace(/&/g, "&amp;")
+    .replace(/</g, "&lt;")
+    .replace(/>/g, "&gt;")
+    .replace(/"/g, "&quot;")
+    .replace(/'/g, "&#39;");
+}
+
+function isValidAddressField(value) {
+  if (!value) return false;
+  const bracketMatch = value.match(/<([^<>]+)>$/);
+  const target = bracketMatch ? bracketMatch[1].trim() : value;
+  return EMAIL_PATTERN.test(target);
+}
+
+export function getSmtpStatus() {
+  const host = normalizeEnvValue(process.env.SMTP_HOST);
+  const rawPort = normalizeEnvValue(process.env.SMTP_PORT || "587");
+  const port = Number(rawPort);
+  const secureEnv = normalizeEnvValue(process.env.SMTP_SECURE);
+  const user = normalizeEnvValue(process.env.SMTP_USER);
+  const pass = normalizeEnvValue(process.env.SMTP_PASS);
+  const from = normalizeEnvValue(process.env.SMTP_FROM) || user;
+  const adminEmail = normalizeEnvValue(process.env.ADMIN_ALERT_EMAIL);
+
+  const missing = [];
+  if (!host) missing.push("SMTP_HOST");
+  if (!user) missing.push("SMTP_USER");
+  if (!pass) missing.push("SMTP_PASS");
+  if (!adminEmail) missing.push("ADMIN_ALERT_EMAIL");
+
+  const anyCredentialPresent = Boolean(user || pass || adminEmail);
+  if (missing.length > 0) {
+    return {
+      configured: false,
+      reason: anyCredentialPresent ? "SMTP_INVALID_CONFIG" : "SMTP_NOT_CONFIGURED",
+      missing,
+      invalid: [],
+    };
   }
 
+  const invalid = [];
+  if (!Number.isInteger(port) || port < 1 || port > 65535) invalid.push("SMTP_PORT");
+  if (!isValidAddressField(user)) invalid.push("SMTP_USER");
+  if (!isValidAddressField(from)) invalid.push("SMTP_FROM");
+  if (!EMAIL_PATTERN.test(adminEmail)) invalid.push("ADMIN_ALERT_EMAIL");
+
+  if (invalid.length > 0) {
+    return {
+      configured: false,
+      reason: "SMTP_INVALID_CONFIG",
+      missing: [],
+      invalid,
+    };
+  }
+
+  const secure = secureEnv ? secureEnv === "true" : port === 465;
+
   return {
-    host,
-    port,
-    secure: process.env.SMTP_SECURE === "true",
-    auth: { user, pass },
-    from,
-    adminEmail,
+    configured: true,
+    config: {
+      host,
+      port,
+      secure,
+      requireTLS: !secure && port === 587,
+      auth: { user, pass },
+      from,
+      adminEmail,
+    },
   };
+}
+
+function createSmtpTransporter(smtpConfig) {
+  return nodemailer.createTransport({
+    host: smtpConfig.host,
+    port: smtpConfig.port,
+    secure: smtpConfig.secure,
+    requireTLS: smtpConfig.requireTLS,
+    auth: smtpConfig.auth,
+  });
+}
+
+/**
+ * Verifies the configured SMTP connection without exposing credentials or sending an email.
+ */
+export async function verifySmtpConnection({ transporterOverride = null } = {}) {
+  const status = getSmtpStatus();
+  if (!status.configured && !transporterOverride) {
+    return {
+      ok: false,
+      reason: status.reason,
+      missing: status.missing,
+      invalid: status.invalid,
+    };
+  }
+
+  const smtp = status.config;
+  const transporter = transporterOverride || createSmtpTransporter(smtp);
+
+  try {
+    await transporter.verify();
+    return {
+      ok: true,
+      host: smtp?.host || "custom-transport",
+      port: smtp?.port || 587,
+      secure: Boolean(smtp?.secure),
+    };
+  } catch (error) {
+    console.error(`[smtp] Verification failed code=${error?.code || "SMTP_VERIFY_ERROR"}`);
+    return {
+      ok: false,
+      reason: "SMTP_CONNECTION_FAILED",
+      code: error?.code || "SMTP_VERIFY_ERROR",
+      host: smtp?.host || "custom-transport",
+      port: smtp?.port || 587,
+    };
+  }
 }
 
 export async function loadInventoryItems() {
@@ -71,25 +182,21 @@ export async function checkAndNotifyLowStock({ force = false, transporterOverrid
     };
   }
 
-  const smtp = getSmtpConfig();
-  if (!smtp && !transporterOverride) {
+  const smtpStatus = getSmtpStatus();
+  if (!smtpStatus.configured && !transporterOverride) {
     return {
       checkedCount: items.length,
       lowStockItems,
       alertedItems: [],
       emailSent: false,
-      reason: "SMTP_NOT_CONFIGURED",
+      reason: smtpStatus.reason,
+      missing: smtpStatus.missing,
+      invalid: smtpStatus.invalid,
     };
   }
 
-  const transporter =
-    transporterOverride ||
-    nodemailer.createTransport({
-      host: smtp.host,
-      port: smtp.port,
-      secure: smtp.secure,
-      auth: smtp.auth,
-    });
+  const smtp = smtpStatus.config;
+  const transporter = transporterOverride || createSmtpTransporter(smtp);
 
   const subject = `[PizzaChamber] Low Stock Alert (${itemsNeedingAlert.length} item${itemsNeedingAlert.length === 1 ? "" : "s"})`;
   const lines = itemsNeedingAlert.map(
@@ -104,7 +211,7 @@ export async function checkAndNotifyLowStock({ force = false, transporterOverrid
       ${itemsNeedingAlert
         .map(
           (item) =>
-            `<li><strong>${item.name}</strong> (${item.category || "ingredient"}): <strong>${item.quantity} ${item.unit}</strong> (threshold: &lt; ${item.lowStockThreshold})</li>`,
+            `<li><strong>${escapeHtml(item.name)}</strong> (${escapeHtml(item.category || "ingredient")}): <strong>${escapeHtml(item.quantity)} ${escapeHtml(item.unit)}</strong> (threshold: &lt; ${escapeHtml(item.lowStockThreshold)})</li>`,
         )
         .join("")}
     </ul>
@@ -153,7 +260,9 @@ export function startLowStockScheduler() {
         );
       }
     } catch (error) {
-      console.error("[stock-alert] Scheduled low-stock check failed:", error.message);
+      console.error(
+        `[stock-alert] Scheduled low-stock check failed code=${error?.code || "ERROR"}`,
+      );
     }
   });
 }

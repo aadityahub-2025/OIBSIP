@@ -3,7 +3,11 @@ import { adminDb } from "../config/firebaseAdmin.js";
 import { initialInventory, pizzas as seedPizzas } from "../data/catalogSeed.js";
 import { requireAdmin, requireAuth } from "../middleware/auth.js";
 import { ORDER_STATUSES, serializeOrder } from "../services/orderService.js";
-import { checkAndNotifyLowStock, loadInventoryItems } from "../services/stockAlertService.js";
+import {
+  checkAndNotifyLowStock,
+  loadInventoryItems,
+  verifySmtpConnection,
+} from "../services/stockAlertService.js";
 
 const router = Router();
 const seedInventoryMap = new Map(initialInventory.map((item) => [item.id, item]));
@@ -138,6 +142,15 @@ router.post("/inventory/check-low-stock", async (req, res, next) => {
       force: Boolean(req.body?.force),
     });
     res.json(result);
+  } catch (error) {
+    next(error);
+  }
+});
+
+router.post("/inventory/verify-smtp", async (_req, res, next) => {
+  try {
+    const result = await verifySmtpConnection();
+    res.status(result.ok ? 200 : 503).json(result);
   } catch (error) {
     next(error);
   }

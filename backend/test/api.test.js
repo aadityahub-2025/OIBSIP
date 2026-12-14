@@ -5,7 +5,9 @@ import { initialInventory, pizzas as seedPizzas } from "../data/catalogSeed.js";
 
 const mockStore = new Map();
 const mockTokens = new Map();
-const sentEmails = [];
+let sentEmails = [];
+let lastTransportConfig = null;
+let smtpVerifyError = null;
 let razorpayOrderCounter = 0;
 let razorpayOrderError = null;
 
@@ -138,17 +140,26 @@ vi.mock("razorpay", () => ({
 
 vi.mock("nodemailer", () => ({
   default: {
-    createTransport: () => ({
-      sendMail: async (mail) => {
-        sentEmails.push(mail);
-        return { messageId: `msg-${sentEmails.length}` };
-      },
-    }),
+    createTransport: (config) => {
+      lastTransportConfig = config;
+      return {
+        verify: async () => {
+          if (smtpVerifyError) throw smtpVerifyError;
+          return true;
+        },
+        sendMail: async (mail) => {
+          sentEmails.push(mail);
+          return { messageId: `msg-${sentEmails.length}` };
+        },
+      };
+    },
   },
 }));
 
 const { createApp } = await import("../app.js");
-const { checkAndNotifyLowStock } = await import("../services/stockAlertService.js");
+const { checkAndNotifyLowStock, verifySmtpConnection } = await import(
+  "../services/stockAlertService.js"
+);
 
 function seedFirestoreDefaults() {
   for (const pizza of seedPizzas) {
@@ -168,15 +179,19 @@ describe("PizzaChamber Backend API", () => {
     mockStore.clear();
     mockTokens.clear();
     sentEmails.length = 0;
+    lastTransportConfig = null;
+    smtpVerifyError = null;
     razorpayOrderCounter = 0;
     razorpayOrderError = null;
 
     process.env.RAZORPAY_KEY_ID = "rzp_test_mock_key";
     process.env.RAZORPAY_KEY_SECRET = "mock_razorpay_secret_123";
-    process.env.SMTP_HOST = "smtp.mock.local";
+    process.env.SMTP_HOST = "smtp.gmail.com";
     process.env.SMTP_PORT = "587";
+    process.env.SMTP_SECURE = "false";
     process.env.SMTP_USER = "alerts@mock.local";
     process.env.SMTP_PASS = "secret";
+    process.env.SMTP_FROM = "PizzaChamber Alerts <alerts@mock.local>";
     process.env.ADMIN_ALERT_EMAIL = "admin@mock.local";
     process.env.LOW_STOCK_ALERT_COOLDOWN_MINUTES = "360";
 
@@ -481,5 +496,43 @@ describe("PizzaChamber Backend API", () => {
       process.env.NODE_ENV = prevEnv;
       razorpayOrderError = null;
     }
+  });
+
+  it("verifies Gmail SMTP configuration safely without exposing credentials", async () => {
+    const verifyRes = await request(app)
+      .post("/api/admin/inventory/verify-smtp")
+      .set("Authorization", "Bearer admin-token");
+
+    expect(verifyRes.status).toBe(200);
+    expect(verifyRes.body).toEqual({
+      ok: true,
+      host: "smtp.gmail.com",
+      port: 587,
+      secure: false,
+    });
+    expect(lastTransportConfig).toMatchObject({
+      host: "smtp.gmail.com",
+      port: 587,
+      secure: false,
+      requireTLS: true,
+    });
+    expect(JSON.stringify(verifyRes.body)).not.toContain("secret");
+    expect(JSON.stringify(verifyRes.body)).not.toContain("alerts@mock.local");
+
+    // Non-admin must be rejected
+    const forbidden = await request(app)
+      .post("/api/admin/inventory/verify-smtp")
+      .set("Authorization", "Bearer verified-user-token");
+    expect(forbidden.status).toBe(403);
+
+    // Invalid/missing SMTP config returns safe diagnostics without secret values
+    delete process.env.SMTP_PASS;
+    const missing = await verifySmtpConnection();
+    expect(missing).toEqual({
+      ok: false,
+      reason: "SMTP_INVALID_CONFIG",
+      missing: ["SMTP_PASS"],
+      invalid: [],
+    });
   });
 });

@@ -11,6 +11,7 @@
     "dev": "node --watch server.js",
     "seed": "node scripts/seedFirestore.js",
     "set-admin": "node scripts/setAdminClaim.js",
+    "verify-smtp": "node scripts/verifySmtp.js",
     "test": "vitest run"
   },
   "dependencies": {
