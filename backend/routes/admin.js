@@ -6,7 +6,8 @@ import { ORDER_STATUSES, serializeOrder } from "../services/orderService.js";
 import {
   checkAndNotifyLowStock,
   loadInventoryItems,
-  verifySmtpConnection,
+  sendTestAlertEmail,
+  verifyResendConnection,
 } from "../services/stockAlertService.js";
 
 const router = Router();
@@ -147,12 +148,26 @@ router.post("/inventory/check-low-stock", async (req, res, next) => {
   }
 });
 
-router.post("/inventory/verify-smtp", async (_req, res, next) => {
+router.post("/inventory/verify-email", async (req, res, next) => {
   try {
-    const result = await verifySmtpConnection();
-    res.status(result.ok ? 200 : 503).json(result);
+    const verification = await verifyResendConnection();
+    if (!verification.ok) {
+      return res.status(503).json(verification);
+    }
+
+    if (req.body?.sendTest) {
+      const testResult = await sendTestAlertEmail();
+      return res.json({
+        ...verification,
+        testEmailSent: testResult.ok,
+        messageId: testResult.messageId,
+        sentAt: testResult.sentAt,
+      });
+    }
+
+    return res.json(verification);
   } catch (error) {
-    next(error);
+    return next(error);
   }
 });
 

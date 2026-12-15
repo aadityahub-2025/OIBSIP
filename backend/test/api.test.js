@@ -6,8 +6,12 @@ import { initialInventory, pizzas as seedPizzas } from "../data/catalogSeed.js";
 const mockStore = new Map();
 const mockTokens = new Map();
 let sentEmails = [];
-let lastTransportConfig = null;
-let smtpVerifyError = null;
+let lastResendApiKey = null;
+let resendDomainsResponse = {
+  data: { data: [{ name: "mock.local", status: "verified" }] },
+  error: null,
+};
+let resendSendError = null;
 let razorpayOrderCounter = 0;
 let razorpayOrderError = null;
 
@@ -138,26 +142,28 @@ vi.mock("razorpay", () => ({
   },
 }));
 
-vi.mock("nodemailer", () => ({
-  default: {
-    createTransport: (config) => {
-      lastTransportConfig = config;
-      return {
-        verify: async () => {
-          if (smtpVerifyError) throw smtpVerifyError;
-          return true;
-        },
-        sendMail: async (mail) => {
+vi.mock("resend", () => ({
+  Resend: class MockResend {
+    constructor(apiKey) {
+      lastResendApiKey = apiKey;
+      this.domains = {
+        list: async () => resendDomainsResponse,
+      };
+      this.emails = {
+        send: async (mail) => {
+          if (resendSendError) {
+            return { data: null, error: resendSendError };
+          }
           sentEmails.push(mail);
-          return { messageId: `msg-${sentEmails.length}` };
+          return { data: { id: `email_mock_${sentEmails.length}` }, error: null };
         },
       };
-    },
+    }
   },
 }));
 
 const { createApp } = await import("../app.js");
-const { checkAndNotifyLowStock, verifySmtpConnection } = await import(
+const { checkAndNotifyLowStock, verifyResendConnection } = await import(
   "../services/stockAlertService.js"
 );
 
@@ -179,19 +185,19 @@ describe("PizzaChamber Backend API", () => {
     mockStore.clear();
     mockTokens.clear();
     sentEmails.length = 0;
-    lastTransportConfig = null;
-    smtpVerifyError = null;
+    lastResendApiKey = null;
+    resendDomainsResponse = {
+      data: { data: [{ name: "mock.local", status: "verified" }] },
+      error: null,
+    };
+    resendSendError = null;
     razorpayOrderCounter = 0;
     razorpayOrderError = null;
 
     process.env.RAZORPAY_KEY_ID = "rzp_test_mock_key";
     process.env.RAZORPAY_KEY_SECRET = "mock_razorpay_secret_123";
-    process.env.SMTP_HOST = "smtp.gmail.com";
-    process.env.SMTP_PORT = "587";
-    process.env.SMTP_SECURE = "false";
-    process.env.SMTP_USER = "alerts@mock.local";
-    process.env.SMTP_PASS = "secret";
-    process.env.SMTP_FROM = "PizzaChamber Alerts <alerts@mock.local>";
+    process.env.RESEND_API_KEY = "re_test_mock_key";
+    process.env.RESEND_FROM_EMAIL = "PizzaChamber Alerts <alerts@mock.local>";
     process.env.ADMIN_ALERT_EMAIL = "admin@mock.local";
     process.env.LOW_STOCK_ALERT_COOLDOWN_MINUTES = "360";
 
@@ -437,15 +443,32 @@ describe("PizzaChamber Backend API", () => {
 
     const firstRun = await checkAndNotifyLowStock();
     expect(firstRun.emailSent).toBe(true);
+    expect(firstRun.messageId).toBe("email_mock_1");
     expect(firstRun.alertedItems.some((item) => item.id === "base-classic")).toBe(true);
     expect(sentEmails).toHaveLength(1);
-    expect(sentEmails[0].to).toBe("admin@mock.local");
+    expect(sentEmails[0].from).toBe("PizzaChamber Alerts <alerts@mock.local>");
+    expect(sentEmails[0].to).toEqual(["admin@mock.local"]);
 
     // Second run within cooldown should not spam duplicate email
     const secondRun = await checkAndNotifyLowStock();
     expect(secondRun.emailSent).toBe(false);
     expect(secondRun.reason).toBe("COOLDOWN_ACTIVE");
     expect(sentEmails).toHaveLength(1);
+
+    // Forced run when Resend fails must not update cooldown timestamp
+    const prevAlertAt = mockStore.get("inventory/base-classic").lastLowStockAlertAt;
+    resendSendError = {
+      name: "validation_error",
+      statusCode: 403,
+      message: "Domain is not verified",
+    };
+    const failedAdminTrigger = await request(app)
+      .post("/api/admin/inventory/check-low-stock")
+      .set("Authorization", "Bearer admin-token")
+      .send({ force: true });
+    expect(failedAdminTrigger.status).toBe(502);
+    expect(failedAdminTrigger.body.code).toBe("validation_error");
+    expect(mockStore.get("inventory/base-classic").lastLowStockAlertAt).toBe(prevAlertAt);
   });
 
   it("strips quotes from Razorpay env keys and exposes clear gateway diagnostics in production", async () => {
@@ -498,40 +521,118 @@ describe("PizzaChamber Backend API", () => {
     }
   });
 
-  it("verifies Gmail SMTP configuration safely without exposing credentials", async () => {
+  it("verifies Resend email configuration safely without exposing credentials", async () => {
     const verifyRes = await request(app)
-      .post("/api/admin/inventory/verify-smtp")
+      .post("/api/admin/inventory/verify-email")
       .set("Authorization", "Bearer admin-token");
 
     expect(verifyRes.status).toBe(200);
     expect(verifyRes.body).toEqual({
       ok: true,
-      host: "smtp.gmail.com",
-      port: 587,
-      secure: false,
+      provider: "resend",
+      permission: "full_access",
+      senderDomain: "mock.local",
+      domainStatus: "verified",
     });
-    expect(lastTransportConfig).toMatchObject({
-      host: "smtp.gmail.com",
-      port: 587,
-      secure: false,
-      requireTLS: true,
-    });
-    expect(JSON.stringify(verifyRes.body)).not.toContain("secret");
+    expect(lastResendApiKey).toBe("re_test_mock_key");
+    expect(JSON.stringify(verifyRes.body)).not.toContain("re_test_mock_key");
     expect(JSON.stringify(verifyRes.body)).not.toContain("alerts@mock.local");
+    expect(JSON.stringify(verifyRes.body)).not.toContain("admin@mock.local");
+
+    // Sending-only Resend API keys return 401 restricted_api_key on domains.list()
+    resendDomainsResponse = {
+      data: null,
+      error: {
+        name: "restricted_api_key",
+        statusCode: 401,
+        message: "This API key is restricted to only send emails.",
+      },
+    };
+    const sendingOnlyRes = await request(app)
+      .post("/api/admin/inventory/verify-email")
+      .set("Authorization", "Bearer admin-token");
+    expect(sendingOnlyRes.status).toBe(200);
+    expect(sendingOnlyRes.body).toEqual({
+      ok: true,
+      provider: "resend",
+      permission: "sending_access",
+      senderDomain: "mock.local",
+      domainStatus: "unverified_check_skipped",
+    });
+
+    // Optional test email dispatch via admin verification route
+    const testSendRes = await request(app)
+      .post("/api/admin/inventory/verify-email")
+      .set("Authorization", "Bearer admin-token")
+      .send({ sendTest: true });
+    expect(testSendRes.status).toBe(200);
+    expect(testSendRes.body.testEmailSent).toBe(true);
+    expect(testSendRes.body.messageId).toBe("email_mock_1");
+    expect(sentEmails).toHaveLength(1);
+    expect(sentEmails[0].to).toEqual(["admin@mock.local"]);
+
+    // Invalid Resend API key fails with safe diagnostic code
+    resendDomainsResponse = {
+      data: null,
+      error: {
+        name: "validation_error",
+        statusCode: 401,
+        message: "API key is invalid",
+      },
+    };
+    const invalidKeyRes = await request(app)
+      .post("/api/admin/inventory/verify-email")
+      .set("Authorization", "Bearer admin-token");
+    expect(invalidKeyRes.status).toBe(503);
+    expect(invalidKeyRes.body).toEqual({
+      ok: false,
+      provider: "resend",
+      reason: "EMAIL_AUTH_FAILED",
+      code: "validation_error",
+    });
+
+    // Unverified custom sender domain fails clearly
+    resendDomainsResponse = {
+      data: { data: [{ name: "mock.local", status: "pending" }] },
+      error: null,
+    };
+    const unverifiedDomainRes = await request(app)
+      .post("/api/admin/inventory/verify-email")
+      .set("Authorization", "Bearer admin-token");
+    expect(unverifiedDomainRes.status).toBe(503);
+    expect(unverifiedDomainRes.body).toEqual({
+      ok: false,
+      provider: "resend",
+      reason: "SENDER_DOMAIN_NOT_VERIFIED",
+      senderDomain: "mock.local",
+      domainStatus: "pending",
+    });
+
+    // Built-in Resend testing sender passes without custom domain verification
+    process.env.RESEND_FROM_EMAIL = "PizzaChamber Alerts <onboarding@resend.dev>";
+    const testingSenderRes = await verifyResendConnection();
+    expect(testingSenderRes).toEqual({
+      ok: true,
+      provider: "resend",
+      permission: "full_access",
+      senderDomain: "resend.dev",
+      domainStatus: "testing_sender",
+    });
 
     // Non-admin must be rejected
     const forbidden = await request(app)
-      .post("/api/admin/inventory/verify-smtp")
+      .post("/api/admin/inventory/verify-email")
       .set("Authorization", "Bearer verified-user-token");
     expect(forbidden.status).toBe(403);
 
-    // Invalid/missing SMTP config returns safe diagnostics without secret values
-    delete process.env.SMTP_PASS;
-    const missing = await verifySmtpConnection();
+    // Invalid/missing Resend config returns safe diagnostics without secret values
+    delete process.env.RESEND_API_KEY;
+    const missing = await verifyResendConnection();
     expect(missing).toEqual({
       ok: false,
-      reason: "SMTP_INVALID_CONFIG",
-      missing: ["SMTP_PASS"],
+      provider: "resend",
+      reason: "EMAIL_INVALID_CONFIG",
+      missing: ["RESEND_API_KEY"],
       invalid: [],
     });
   });
